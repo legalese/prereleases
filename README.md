@@ -53,7 +53,10 @@ lists it. "Re-run failed jobs" on that run repairs the release: the four WASM
 assets are replaced, never added twice, and so is the WASM section of the body.
 That section sits between `<!-- wasm-status -->` and `<!-- /wasm-status -->`
 (invisible in the page); a re-run replaces what is between them and nothing
-else, so text added to the body by hand, before or after, survives. Releases cut
+else, so text added to the body by hand, before or after, survives. A marker
+line inside a fenced code block of that hand-written text is not ours and is
+left alone (unless the body's fences do not pair up, when every marker line
+counts). Releases cut
 before the WebAssembly build was added carry no `jl4-core.*` at all.
 
 Known limits:
@@ -61,19 +64,26 @@ Known limits:
 - The run stays open, and so holds the `unstable-prerelease` concurrency group,
   until the WebAssembly jobs end. Every step that can hang has its own timeout
   (toolchain install 20 minutes, build 55), so a hang ends as a failed step; the
-  job limits (90 and 15 minutes) are a backstop, and the worst case, about 105
+  job limits (90 and 30 minutes) are a backstop, and the worst case, about 120
   minutes, would delay the next cut. What the run's conclusion is after a
   JOB-level timeout has not been measured, which is why the step timeouts exist.
 - The toolchain is installed by a pinned `ghc-wasm-meta` commit, checked
-  against a sha256, but that commit's `setup.sh` still downloads the GHC and
-  other bindists its `autogen.json` and GitLab pipelines name, and those are not
-  checked. A cold shelf run can therefore build with a different GHC build than
-  the one `l4-ide`'s CI has cached: 9.10.3.20260403 in a recent `l4-ide` log,
-  9.10.3.20260731 from a bootstrap of the pinned commit on 2026-12-01.
-- The caches are saved by hand, as soon as the toolchain is installed and after
-  the build whether or not it succeeded, so a cold run that fails does not leave
-  every later run cold. A build that failed is saved under a key of its own,
-  `-partial-`, and is only used to start the next build from.
+  against a sha256, and that commit is part of the toolchain's cache key, so
+  changing the pin starts from a fresh toolchain. But that commit's `setup.sh`
+  still downloads the GHC and other bindists its `autogen.json` names, by dated
+  URL: `autogen.json` carries a sha256 for each, which `setup.sh` does not check,
+  so those downloads are pinned by URL and not by hash. A cold shelf run can
+  therefore build with a different GHC build than the one `l4-ide`'s CI has
+  cached: 9.10.3.20260403 in a recent `l4-ide` log, 9.10.3.20260731 from a
+  bootstrap of the pinned commit on 2026-12-01.
+- The caches are saved by hand: the toolchain once it has installed and passed
+  its check, the dependencies after the build whether or not it succeeded, so a
+  cold run that fails does not leave every later run cold. A build that failed
+  is saved under a prefix of its own, `wasm-partial-`, with the day of the run;
+  it is listed after the finished entries in `restore-keys`, so a finished entry
+  always wins, it is only used by a later run on the same UTC day, and a build
+  that started from one saves no further partial. A save that fails or times
+  out does not stop the WebAssembly from being built and attached.
 
 ## Cutting a build
 

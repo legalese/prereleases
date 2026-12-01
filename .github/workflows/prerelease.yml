@@ -464,12 +464,14 @@ jobs:
   # there is none.
   #
   # The recipe is the `build-wasm` job of l4-ide's main-tag.yml, with the load
-  # test of the `wasm-build` job of its pr-checks.yml, and the same cache keys.
-  # Two departures, both decided by Claude 2026-12-01, pending Meng's review:
-  # the bootstrap is pinned to one ghc-wasm-meta commit and checked against a
-  # sha256 instead of running whatever `master` is that day, and the caches are
-  # saved as soon as there is something worth saving (see "Why the caches are
-  # saved by hand"). l4-ide's own two workflows still fetch `master`.
+  # test of the `wasm-build` job of its pr-checks.yml, and the same cache keys
+  # except one. Departures, all decided by Claude 2026-12-01, pending Meng's
+  # review: the bootstrap is pinned to one ghc-wasm-meta commit and checked
+  # against a sha256 instead of running whatever `master` is that day, and the
+  # toolchain cache key carries that commit, so a re-pin is not answered by the
+  # old toolchain from a warm cache; and the caches are saved as soon as there
+  # is something worth saving (see "Why the caches are saved by hand").
+  # l4-ide's own two workflows still fetch `master`.
   # Caches are repo-scoped, so none of l4-ide's is readable here: the first run
   # of this job on the shelf builds the toolchain and every dependency from
   # nothing, and, because the toolchain bootstrap fetches whatever the pinned
@@ -480,13 +482,22 @@ jobs:
   # Why the caches are saved by hand: `actions/cache` saves only if the whole
   # job succeeded (its `post-if` is `success()`), so a cold run that fails or
   # times out would save nothing and the next run would be cold again, and
-  # again, until one run got through. So the toolchain is saved the moment its
-  # install step succeeds, and the dependencies after the build step whatever
-  # its outcome (a failed build is saved under a key of its own, `-partial-`,
-  # never under the real key: a key that exists cannot be reserved again, as
-  # actions/toolkit's `ReserveCacheError` says, so a half-built store under the
-  # real key would be restored as an exact hit, and never replaced by the
-  # finished one, for as long as anything used it).
+  # again, until one run got through. So the toolchain is saved once it has
+  # installed AND passed the check that follows it (an install that exits 0 but
+  # is broken must not be cached under a key that cannot be replaced), and the
+  # dependencies after the build step whatever its outcome. A failed build is
+  # saved under a prefix of its own, `wasm-partial-`, never under the real key:
+  # a key that exists cannot be reserved again, as actions/toolkit's
+  # `ReserveCacheError` says, so a half-built store under the real key would be
+  # restored as an exact hit, and never replaced by the finished one, for as
+  # long as anything used it. The partial prefix is the LAST of the
+  # restore-keys, so any finished entry wins over any partial one; it carries
+  # the day of the run, so a partial that makes every build fail is not
+  # restored after that UTC day; and a build that itself started from a partial
+  # saves no new one. All the cache saves have `continue-on-error: true` at step
+  # level: a save that times out or fails must never stop a built WASM from
+  # shipping (a step with no status function in its `if` is skipped once an
+  # earlier step has failed).
   #
   # Timeouts. The job limit (90 minutes) is a backstop only. How a run's
   # conclusion looks after a JOB-level timeout, with `continue-on-error`, has
@@ -506,8 +517,14 @@ jobs:
     continue-on-error: true
     # The run, and with it the `unstable-prerelease` concurrency group, stays
     # open until this job ends, so a hung build would hold up the next
-    # prerelease: at most 90 minutes here and 15 in `publish-wasm`.
+    # prerelease: at most 90 minutes here and 30 in `publish-wasm`.
     timeout-minutes: 90
+    env:
+      # The ghc-wasm-meta commit the toolchain is installed from, and the
+      # sha256 of its archive (see "Install GHC WASM toolchain"). The commit is
+      # also part of the toolchain cache key.
+      META_COMMIT: 06c106b3e9c0fbed4376931773a4aee80c3f5698
+      META_SHA256: b8229c97c21ab3bf968ad1f6cfc1e130bfd270e5739ebe3a5ace80919b7643a5
     outputs:
       built: ${{ steps.verdict.outputs.built }}
       detail: ${{ steps.verdict.outputs.detail }}
@@ -546,13 +563,16 @@ jobs:
           done
           sudo apt-get install -y curl xz-utils binaryen
 
+      # The key carries the pinned commit: l4-ide's `ghc-wasm-<flavour>-<os>`
+      # would go on answering a re-pin with the old toolchain for as long as the
+      # entry stayed warm, because the install step is skipped on an exact hit.
       - name: Restore the GHC WASM toolchain
         id: cache-ghc-wasm
         uses: actions/cache/restore@v5
         timeout-minutes: 10
         with:
           path: ~/.ghc-wasm
-          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}
+          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}-${{ env.META_COMMIT }}
 
       # l4-ide's `curl -L .../master/bootstrap.sh | FLAVOUR=9.10 bash`, minus
       # the `master`: bootstrap.sh downloads the master tarball of ghc-wasm-meta
@@ -561,8 +581,11 @@ jobs:
       # file with the tarball another session had read and verified), checks it
       # against a sha256, and runs the same setup.sh with the same FLAVOUR.
       # setup.sh then downloads the toolchain bindists named in that commit's
-      # autogen.json and in GitLab pipelines it reads; THOSE are not pinned or
-      # checked here. If GitLab ever serves other bytes for this commit's
+      # autogen.json, by dated URL (it reads GitLab pipelines only when
+      # UPSTREAM_*_PIPELINE_ID is set, and nothing here sets it). autogen.json
+      # carries a sha256 for each of them, but setup.sh does not check it, so
+      # those downloads are pinned by URL and not by hash, and this step does
+      # not check them either. If GitLab ever serves other bytes for this commit's
       # archive, the check below fails, loudly: compare the trees and re-pin.
       # `shell: bash` is what turns on `pipefail`, as in main-tag.yml's step; a
       # failed download is an error here, and there is no pipe left to hide one.
@@ -571,9 +594,6 @@ jobs:
         if: steps.cache-ghc-wasm.outputs.cache-hit != 'true'
         shell: bash
         timeout-minutes: 20
-        env:
-          META_COMMIT: 06c106b3e9c0fbed4376931773a4aee80c3f5698
-          META_SHA256: b8229c97c21ab3bf968ad1f6cfc1e130bfd270e5739ebe3a5ace80919b7643a5
         run: |
           set -euo pipefail
           D="$(mktemp -d)"
@@ -584,21 +604,24 @@ jobs:
           cd "$D/meta"
           FLAVOUR="${GHC_WASM_VERSION}" ./setup.sh
 
-      # Right after the install, before `cabal update` and the build put more
-      # into ~/.ghc-wasm: the entry is the toolchain and nothing else.
-      - name: Save the GHC WASM toolchain
-        if: steps.install.outcome == 'success'
-        uses: actions/cache/save@v5
-        timeout-minutes: 10
-        with:
-          path: ~/.ghc-wasm
-          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}
-
       - name: Verify GHC WASM installation
         run: |
           source ~/.ghc-wasm/env
           wasm32-wasi-ghc --version
           wasm32-wasi-cabal --version
+
+      # After the check above, before `cabal update` and the build put more into
+      # ~/.ghc-wasm: the entry is a toolchain that ran, and nothing else.
+      # `continue-on-error`: a save that fails or times out must not stop the
+      # build (see "Why the caches are saved by hand").
+      - name: Save the GHC WASM toolchain
+        if: steps.install.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        timeout-minutes: 10
+        with:
+          path: ~/.ghc-wasm
+          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}-${{ env.META_COMMIT }}
 
       - name: Restore WASM dependencies
         id: wasm-deps
@@ -609,8 +632,11 @@ jobs:
             ~/.ghc-wasm/.cabal/store
             dist-newstyle
           key: wasm-deps-${{ env.GHC_WASM_VERSION }}-${{ hashFiles('cabal-wasm.project', 'jl4-core/jl4-core.cabal', 'jl4-wasm/jl4-wasm.cabal') }}
+          # Finished entries first: the actions try these in order, so a
+          # finished entry of any age wins over every partial one.
           restore-keys: |
             wasm-deps-${{ env.GHC_WASM_VERSION }}-
+            wasm-partial-${{ env.GHC_WASM_VERSION }}-${{ needs.resolve.outputs.date }}-
 
       - name: Build WASM binary
         id: build
@@ -627,6 +653,7 @@ jobs:
       - name: Save WASM dependencies
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.wasm-deps.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v5
+        continue-on-error: true
         timeout-minutes: 10
         with:
           path: |
@@ -634,15 +661,18 @@ jobs:
             dist-newstyle
           key: ${{ steps.wasm-deps.outputs.cache-primary-key }}
 
+      # Not when this build itself started from a partial: that would feed one
+      # partial's possible damage into the next, run after run.
       - name: Save WASM dependencies of a build that failed
-        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' && !contains(steps.wasm-deps.outputs.cache-matched-key, 'wasm-partial-') }}
         uses: actions/cache/save@v5
+        continue-on-error: true
         timeout-minutes: 10
         with:
           path: |
             ~/.ghc-wasm/.cabal/store
             dist-newstyle
-          key: ${{ steps.wasm-deps.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wasm-partial-${{ env.GHC_WASM_VERSION }}-${{ needs.resolve.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # `dist-newstyle` comes back from the cache of an EARLIER build, and a
       # build of another package version leaves its own directory in it, so
@@ -1021,7 +1051,10 @@ jobs:
     if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 15
+    # 30, not 15: the step limits below add up to 24 (5 + 2 + 8 + 4 + 5), and a
+    # job limit under that sum can cancel the job inside the body step, where
+    # the warning that keys on a step FAILURE would never fire.
+    timeout-minutes: 30
     permissions:
       contents: write # upload assets to, and edit the body of, THIS repo's release; no other job but `publish` has this
     env:
@@ -1230,6 +1263,7 @@ jobs:
           # Put it in place of the old one (see the note above this job).
           cat > merge.awk <<'AWK'
           function bare(l) { sub(/\r$/, "", l); return l }
+          function isfence(l) { return l ~ /^ ? ? ?(```|~~~)/ }
           function addsection(   line) {
             while ((getline line < SECTION) > 0) out[n++] = line
             close(SECTION)
@@ -1237,7 +1271,8 @@ jobs:
           {
             t = bare($0)
             if (insec) { if (t == EM) insec = 0; next }
-            if (t == BM) { insec = 1; nsec++; if (!placed) { addsection(); placed = 1 }; next }
+            if (FENCES && isfence(t)) infence = !infence
+            if (!infence && t == BM) { insec = 1; nsec++; if (!placed) { addsection(); placed = 1 }; next }
             out[n++] = $0
           }
           END {
@@ -1263,7 +1298,16 @@ jobs:
             echo "::error::The release body of $TAG came back empty; not editing it."
             exit 1
           fi
-          awk -v BM="<!-- wasm-status -->" -v EM="<!-- /wasm-status -->" -v SECTION=section.md -f merge.awk body-now.md > body.md
+          # A marker line inside a fenced code block of hand-written text (an
+          # example, say) is not ours. If the fences do not pair up, the body
+          # cannot be read that way, and every marker line counts.
+          NFENCE="$(grep -c -E '^ {0,3}(```|~~~)' body-now.md || true)"
+          FENCES=1
+          if [ $((NFENCE % 2)) -ne 0 ]; then
+            FENCES=0
+            echo "the body has an odd number of code fences; reading it without them" >&2
+          fi
+          awk -v BM="<!-- wasm-status -->" -v EM="<!-- /wasm-status -->" -v SECTION=section.md -v FENCES="$FENCES" -f merge.awk body-now.md > body.md
           if ! grep -q '[^[:space:]]' body.md || ! grep -q '^<!-- wasm-status -->' body.md; then
             echo "::error::The merged release body is empty or has no WASM section; not editing the release."
             exit 1
