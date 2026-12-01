@@ -60,8 +60,10 @@ a new section is added at the end, so nothing is ever deleted from a marker to
 the end of the body. A marker line inside a fenced code block of hand-written
 text is skipped as far as a line-by-line reading can tell; if it misreads (a
 fence of four backticks around three, say), the worst outcome is one extra
-section at the end. Releases cut
-before the WebAssembly build was added carry no `jl4-core.*` at all.
+section at the end or, if a complete example section (begin marker, text, end
+marker) sits inside a misread fence, that example's text being replaced; the
+loss stops at the example's own end marker. Releases cut before the WebAssembly
+build was added carry no `jl4-core.*` at all.
 
 Known limits:
 
