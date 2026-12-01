@@ -53,10 +53,14 @@ lists it. "Re-run failed jobs" on that run repairs the release: the four WASM
 assets are replaced, never added twice, and so is the WASM section of the body.
 That section sits between `<!-- wasm-status -->` and `<!-- /wasm-status -->`
 (invisible in the page); a re-run replaces what is between them and nothing
-else, so text added to the body by hand, before or after, survives. A marker
-line inside a fenced code block of that hand-written text is not ours and is
-left alone (unless the body's fences do not pair up, when every marker line
-counts). Releases cut
+else, so text added to the body by hand, before or after, survives. Only a
+complete section (a begin marker and the next end marker) is ever replaced; a
+begin marker with no end marker is treated as ordinary text and left alone, and
+a new section is added at the end, so nothing is ever deleted from a marker to
+the end of the body. A marker line inside a fenced code block of hand-written
+text is skipped as far as a line-by-line reading can tell; if it misreads (a
+fence of four backticks around three, say), the worst outcome is one extra
+section at the end. Releases cut
 before the WebAssembly build was added carry no `jl4-core.*` at all.
 
 Known limits:
@@ -82,7 +86,7 @@ Known limits:
   is saved under a prefix of its own, `wasm-partial-`, with the day of the run;
   it is listed after the finished entries in `restore-keys`, so a finished entry
   always wins, it is only used by a later run on the same UTC day, and a build
-  that started from one saves no further partial. A save that fails or times
+  that started from any restored entry saves no partial. A save that fails or times
   out does not stop the WebAssembly from being built and attached.
 
 ## Cutting a build

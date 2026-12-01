@@ -493,8 +493,9 @@ jobs:
   # long as anything used it. The partial prefix is the LAST of the
   # restore-keys, so any finished entry wins over any partial one; it carries
   # the day of the run, so a partial that makes every build fail is not
-  # restored after that UTC day; and a build that itself started from a partial
-  # saves no new one. All the cache saves have `continue-on-error: true` at step
+  # restored after that UTC day; and a build that started from ANY restored
+  # entry saves no partial (it would never be read while a finished entry
+  # exists, and would pass a partial's possible damage on). All the cache saves have `continue-on-error: true` at step
   # level: a save that times out or fails must never stop a built WASM from
   # shipping (a step with no status function in its `if` is skipped once an
   # earlier step has failed).
@@ -661,10 +662,12 @@ jobs:
             dist-newstyle
           key: ${{ steps.wasm-deps.outputs.cache-primary-key }}
 
-      # Not when this build itself started from a partial: that would feed one
-      # partial's possible damage into the next, run after run.
+      # Only when nothing was restored: a build that started from a finished
+      # entry would save a partial that is never read while that entry exists,
+      # and one that started from a partial would feed that partial's possible
+      # damage into the next, run after run.
       - name: Save WASM dependencies of a build that failed
-        if: ${{ !cancelled() && steps.build.outcome == 'failure' && !contains(steps.wasm-deps.outputs.cache-matched-key, 'wasm-partial-') }}
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' && steps.wasm-deps.outputs.cache-matched-key == '' }}
         uses: actions/cache/save@v5
         continue-on-error: true
         timeout-minutes: 10
@@ -1037,13 +1040,19 @@ jobs:
   #
   # The release body: the WASM section sits between `<!-- wasm-status -->` and
   # `<!-- /wasm-status -->`. A re-run replaces what is between them, in place,
-  # and nothing else: text added by hand before or after survives. A body with
-  # only the first marker (written by an earlier version of this step, or
-  # damaged) has everything from it to the end replaced. If the section
-  # appears more than once, the first place keeps the new section and the
-  # others are removed, with markers and inside, and the step log says so.
-  # Lines are compared with a trailing CR removed, because a body saved from
-  # GitHub's web form has CRLF line ends.
+  # and nothing else: text added by hand before or after survives. Only a
+  # COMPLETE section is ever removed: a begin marker is paired with the next
+  # end marker, and only if no other begin marker comes first. A begin marker
+  # with no end marker (an earlier version of this step wrote that, or the
+  # body was damaged, or a fenced example was misread) is ordinary text and is
+  # left alone; the new section is then added at the end. Nothing is ever
+  # deleted from a marker to the end of the body, so a misreading costs at most
+  # one extra section. If the section appears more than once, the first place
+  # keeps the new section and the others are removed, with markers and inside,
+  # and the step log says so. Lines are compared with a trailing CR removed,
+  # because a body saved from GitHub's web form has CRLF line ends. A marker
+  # line inside a fenced code block of hand-written text is skipped, as far as
+  # a line-by-line reading can tell (it does not parse Markdown).
   # =========================================================================
   publish-wasm:
     name: Attach the WASM
@@ -1268,14 +1277,27 @@ jobs:
             while ((getline line < SECTION) > 0) out[n++] = line
             close(SECTION)
           }
+          # Pass 1, line by line: keep the lines, say which are marker lines.
           {
-            t = bare($0)
-            if (insec) { if (t == EM) insec = 0; next }
+            N++; raw[N] = $0; t = bare($0)
             if (FENCES && isfence(t)) infence = !infence
-            if (!infence && t == BM) { insec = 1; nsec++; if (!placed) { addsection(); placed = 1 }; next }
-            out[n++] = $0
+            if (!infence) { if (t == BM) kind[N] = 1; else if (t == EM) kind[N] = 2 }
           }
           END {
+            # Pair markers: a begin marker belongs to the NEXT end marker, unless
+            # another begin marker comes first, and then it is a lone one.
+            for (i = 1; i <= N; i++) {
+              if (kind[i] == 1) { if (open) nlone++; open = i }
+              else if (kind[i] == 2 && open) { pend[open] = i; open = 0 }
+            }
+            if (open) nlone++
+            # Emit: a complete section is replaced (the first by the new one, the
+            # others dropped); every other line, lone markers included, is kept.
+            i = 1
+            while (i <= N) {
+              if (i in pend) { nsec++; if (!placed) { addsection(); placed = 1 }; i = pend[i] + 1; continue }
+              out[n++] = raw[i]; i++
+            }
             # `gh release view --jq .body` adds a newline of its own, so without
             # this every run would add a blank line at the end of the body.
             while (n > 0 && bare(out[n - 1]) == "") n--
@@ -1285,8 +1307,8 @@ jobs:
             }
             for (i = 0; i < n; i++) print out[i]
             if (nsec > 1) print "found " nsec " WASM sections: kept the first place, removed the others" | "cat 1>&2"
-            if (insec) print "the last WASM section had no end marker: replaced it to the end of the body" | "cat 1>&2"
-            if (nsec == 0) print "no WASM section yet: added one at the end" | "cat 1>&2"
+            if (nlone > 0) print "found " nlone " begin marker(s) with no end marker: left alone as ordinary text" | "cat 1>&2"
+            if (nsec == 0) print "no complete WASM section yet: added one at the end" | "cat 1>&2"
           }
           AWK
 
