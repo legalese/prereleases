@@ -34,24 +34,27 @@ Each release also carries the L4 core compiled to WebAssembly, built from the
 same `l4-ide` commit as the archives: `jl4-core.wasm`, `jl4-core.mjs` (its
 JavaScript glue) and `wasm-version.txt` (`<YYYYMMDD>-<first 8 of the commit>`),
 under the names `l4-ide`'s `main-tag.yml` gives them on its releases. Their
-SHA-256 lines are appended to `SHA256SUMS`, after the three archive lines.
+SHA-256 lines are in a separate asset, `SHA256SUMS-wasm`, in the same format as
+`SHA256SUMS`: check them with `sha256sum --ignore-missing -c SHA256SUMS-wasm`
+(`shasum -a 256 --ignore-missing -c SHA256SUMS-wasm` on a Mac without
+coreutils). `SHA256SUMS` lists the archives only and is never changed after the
+release is published.
 
 They arrive **after** the archives: the workflow publishes the binaries first
 and attaches the WebAssembly when its own job finishes, so a failed or slow
 WebAssembly build never holds the binaries back. A release page opened in
-that window has the archives and no `jl4-core.*` yet. If the build or the
-attach fails, the release body says so under "WASM: not attached", with the
-result of each step and a link to the run; treat any `jl4-core.*` asset on
-such a release as unverified unless `SHA256SUMS` lists it. "Re-run failed
-jobs" on that run repairs the release: the WASM section replaces the failure
-note and the WASM lines in `SHA256SUMS` are replaced, never doubled. Releases
-cut before the WebAssembly build was added carry no `jl4-core.*` at all.
+that window has the archives and no `jl4-core.*` yet. The WebAssembly is an
+optional extra, so if its build or attach fails the run is still green, because
+the binaries are out. The failure is not silent: the release body says so under
+"WASM: not attached", with the result of each step and a link to the run, and
+the run's summary and a warning annotation on it say the same. Treat any `jl4-core.*` asset on such a release as
+unverified unless `SHA256SUMS-wasm` lists it. "Re-run failed jobs" on that run
+repairs the release: the WASM section replaces the failure note, and the four
+WASM assets are replaced, never added twice. Releases cut before the
+WebAssembly build was added carry no `jl4-core.*` at all.
 
-Two things follow from attaching afterwards. `SHA256SUMS` is edited once after
-publication (three lines appended, the archive lines unchanged), and the run
-stays open, and so holds the `unstable-prerelease` concurrency group, until the
-WebAssembly job ends (its limit is 90 minutes). The run also turns red when the
-WebAssembly fails, although the binaries are out.
+The run stays open, and so holds the `unstable-prerelease` concurrency group,
+until the WebAssembly job ends (its limit is 90 minutes).
 
 ## Cutting a build
 
