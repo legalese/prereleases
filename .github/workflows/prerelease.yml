@@ -96,6 +96,7 @@ jobs:
       short_sha: ${{ steps.plan.outputs.short_sha }}
       tag: ${{ steps.plan.outputs.tag }}
       built_at: ${{ steps.plan.outputs.built_at }}
+      date: ${{ steps.plan.outputs.date }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
       # Guard first, checkout second: a `main` dispatch should cost nothing.
@@ -179,6 +180,7 @@ jobs:
             echo "short_sha=$SHORT"
             echo "tag=$TAG"
             echo "built_at=$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "date=$DATE"
             echo "publish=$PUBLISH"
           } >> "$GITHUB_OUTPUT"
 
@@ -463,9 +465,36 @@ jobs:
   #
   # The recipe is the `build-wasm` job of l4-ide's main-tag.yml, with the load
   # test of the `wasm-build` job of its pr-checks.yml, and the same cache keys.
+  # Two departures, both decided by Claude 2026-12-01, pending Meng's review:
+  # the bootstrap is pinned to one ghc-wasm-meta commit and checked against a
+  # sha256 instead of running whatever `master` is that day, and the caches are
+  # saved as soon as there is something worth saving (see "Why the caches are
+  # saved by hand"). l4-ide's own two workflows still fetch `master`.
   # Caches are repo-scoped, so none of l4-ide's is readable here: the first run
   # of this job on the shelf builds the toolchain and every dependency from
-  # nothing.
+  # nothing, and, because the toolchain bootstrap fetches whatever the pinned
+  # recipe's URLs serve, may use a different GHC build than the one l4-ide
+  # cached (9.10.3.20260403 in l4-ide's CI log, 9.10.3.20260731 from a fresh
+  # bootstrap of the pinned commit on 2026-12-01).
+  #
+  # Why the caches are saved by hand: `actions/cache` saves only if the whole
+  # job succeeded (its `post-if` is `success()`), so a cold run that fails or
+  # times out would save nothing and the next run would be cold again, and
+  # again, until one run got through. So the toolchain is saved the moment its
+  # install step succeeds, and the dependencies after the build step whatever
+  # its outcome (a failed build is saved under a key of its own, `-partial-`,
+  # never under the real key: a key that exists cannot be reserved again, as
+  # actions/toolkit's `ReserveCacheError` says, so a half-built store under the
+  # real key would be restored as an exact hit, and never replaced by the
+  # finished one, for as long as anything used it).
+  #
+  # Timeouts. The job limit (90 minutes) is a backstop only. How a run's
+  # conclusion looks after a JOB-level timeout, with `continue-on-error`, has
+  # not been measured: GitHub's documentation says a timeout cancels the job and
+  # describes `continue-on-error` only for a job that fails. So each step that
+  # can hang has its own `timeout-minutes`, which ends it as a step FAILURE,
+  # which the job-level `continue-on-error` absorbs; one step at its limit,
+  # with the others at their usual length, stays well inside 90 minutes.
   # =========================================================================
   build-wasm:
     name: Build WASM
@@ -475,22 +504,25 @@ jobs:
     # for why, and for where the failure is reported instead), decided by
     # Claude 2026-12-01, pending Meng's review.
     continue-on-error: true
-    outputs:
-      built: ${{ steps.built.outputs.built }}
     # The run, and with it the `unstable-prerelease` concurrency group, stays
     # open until this job ends, so a hung build would hold up the next
-    # prerelease. A cold run (no toolchain cache, no dependency cache) is the
-    # long case; this leaves it room and not six hours.
+    # prerelease: at most 90 minutes here and 15 in `publish-wasm`.
     timeout-minutes: 90
+    outputs:
+      built: ${{ steps.verdict.outputs.built }}
+      detail: ${{ steps.verdict.outputs.detail }}
     steps:
       # The SHA the `resolve` job pinned, never the branch name, for the same
       # reason as in `build`: the WASM must be a build of the program whose
-      # archives it sits beside.
+      # archives it sits beside. No credentials are left in the checkout: this
+      # job runs code from the toolchain download, and needs no write access.
       - uses: actions/checkout@v5
+        timeout-minutes: 5
         with:
           repository: legalese/l4-ide
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: true
+          persist-credentials: false
 
       - name: Confirm the checkout is the resolved commit
         env:
@@ -505,6 +537,7 @@ jobs:
           echo "Building $GOT"
 
       - name: Install system dependencies
+        timeout-minutes: 5
         run: |
           for i in 1 2 3; do
             sudo apt-get update && break
@@ -513,17 +546,53 @@ jobs:
           done
           sudo apt-get install -y curl xz-utils binaryen
 
-      - name: Cache GHC WASM toolchain
+      - name: Restore the GHC WASM toolchain
         id: cache-ghc-wasm
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
+        timeout-minutes: 10
         with:
           path: ~/.ghc-wasm
           key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}
 
+      # l4-ide's `curl -L .../master/bootstrap.sh | FLAVOUR=9.10 bash`, minus
+      # the `master`: bootstrap.sh downloads the master tarball of ghc-wasm-meta
+      # and execs its setup.sh, so this fetches the tarball of one commit
+      # (the head of `master` on 2026-12-01, whose tree was compared file by
+      # file with the tarball another session had read and verified), checks it
+      # against a sha256, and runs the same setup.sh with the same FLAVOUR.
+      # setup.sh then downloads the toolchain bindists named in that commit's
+      # autogen.json and in GitLab pipelines it reads; THOSE are not pinned or
+      # checked here. If GitLab ever serves other bytes for this commit's
+      # archive, the check below fails, loudly: compare the trees and re-pin.
+      # `shell: bash` is what turns on `pipefail`, as in main-tag.yml's step; a
+      # failed download is an error here, and there is no pipe left to hide one.
       - name: Install GHC WASM toolchain
+        id: install
         if: steps.cache-ghc-wasm.outputs.cache-hit != 'true'
+        shell: bash
+        timeout-minutes: 20
+        env:
+          META_COMMIT: 06c106b3e9c0fbed4376931773a4aee80c3f5698
+          META_SHA256: b8229c97c21ab3bf968ad1f6cfc1e130bfd270e5739ebe3a5ace80919b7643a5
         run: |
-          curl -L https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/raw/master/bootstrap.sh | FLAVOUR=${{ env.GHC_WASM_VERSION }} bash
+          set -euo pipefail
+          D="$(mktemp -d)"
+          curl -fsSL --retry 5 -o "$D/meta.tar.gz" "https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/archive/${META_COMMIT}/ghc-wasm-meta-${META_COMMIT}.tar.gz"
+          echo "${META_SHA256}  $D/meta.tar.gz" | sha256sum -c -
+          mkdir "$D/meta"
+          tar -xzf "$D/meta.tar.gz" -C "$D/meta" --strip-components=1
+          cd "$D/meta"
+          FLAVOUR="${GHC_WASM_VERSION}" ./setup.sh
+
+      # Right after the install, before `cabal update` and the build put more
+      # into ~/.ghc-wasm: the entry is the toolchain and nothing else.
+      - name: Save the GHC WASM toolchain
+        if: steps.install.outcome == 'success'
+        uses: actions/cache/save@v5
+        timeout-minutes: 10
+        with:
+          path: ~/.ghc-wasm
+          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}
 
       - name: Verify GHC WASM installation
         run: |
@@ -531,8 +600,10 @@ jobs:
           wasm32-wasi-ghc --version
           wasm32-wasi-cabal --version
 
-      - name: Cache WASM dependencies
-        uses: actions/cache@v5
+      - name: Restore WASM dependencies
+        id: wasm-deps
+        uses: actions/cache/restore@v5
+        timeout-minutes: 10
         with:
           path: |
             ~/.ghc-wasm/.cabal/store
@@ -542,10 +613,36 @@ jobs:
             wasm-deps-${{ env.GHC_WASM_VERSION }}-
 
       - name: Build WASM binary
+        id: build
+        timeout-minutes: 55
         run: |
           source ~/.ghc-wasm/env
           wasm32-wasi-cabal update
           wasm32-wasi-cabal build jl4-wasm --project-file=cabal-wasm.project
+
+      # Whatever the build's outcome (but not on cancellation), unless there
+      # was nothing to save or the exact key is already there. On success the
+      # real key; on failure a key of its own, see "Why the caches are saved
+      # by hand" above.
+      - name: Save WASM dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.wasm-deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.ghc-wasm/.cabal/store
+            dist-newstyle
+          key: ${{ steps.wasm-deps.outputs.cache-primary-key }}
+
+      - name: Save WASM dependencies of a build that failed
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        uses: actions/cache/save@v5
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.ghc-wasm/.cabal/store
+            dist-newstyle
+          key: ${{ steps.wasm-deps.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
       # `dist-newstyle` comes back from the cache of an EARLIER build, and a
       # build of another package version leaves its own directory in it, so
@@ -572,6 +669,7 @@ jobs:
           echo "Found WASM at: $WASM"
 
       - name: Generate JS FFI glue code
+        timeout-minutes: 5
         env:
           WASM_PATH: ${{ steps.locate.outputs.path }}
         run: |
@@ -579,6 +677,7 @@ jobs:
           $(wasm32-wasi-ghc --print-libdir)/post-link.mjs -i "$WASM_PATH" -o dist-newstyle/jl4-wasm.mjs
 
       - name: Optimize WASM binary
+        timeout-minutes: 10
         env:
           WASM_PATH: ${{ steps.locate.outputs.path }}
         run: |
@@ -590,6 +689,8 @@ jobs:
       # passed in the environment instead of spliced into the script text. It
       # runs on a dry run as well: that is the point of a rehearsal.
       - name: Test WASM binary loads
+        id: loadtest
+        timeout-minutes: 5
         env:
           WASM_PATH: ${{ steps.locate.outputs.path }}
         run: |
@@ -623,36 +724,54 @@ jobs:
 
       # The three files main-tag.yml's release carries, under the same names.
       # `wasm-version.txt` is `<YYYYMMDD>-<first 8 of the commit>`, the format
-      # of main-tag.yml's, with the day taken from the `resolve` job so it is
-      # the day in the tag.
+      # of main-tag.yml's, with the day the `resolve` job put in the tag.
       - name: Stage the WASM assets
+        timeout-minutes: 5
         env:
           WASM_PATH: ${{ steps.locate.outputs.path }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          BUILT_AT: ${{ needs.resolve.outputs.built_at }}
+          DAY: ${{ needs.resolve.outputs.date }}
         run: |
           set -eu
           mkdir -p wasm-assets
           cp "$WASM_PATH" wasm-assets/jl4-core.wasm
           cp dist-newstyle/jl4-wasm.mjs wasm-assets/jl4-core.mjs
-          DAY="${BUILT_AT%% *}"
-          echo "${DAY//-/}-${SHA:0:8}" > wasm-assets/wasm-version.txt
+          echo "${DAY}-${SHA:0:8}" > wasm-assets/wasm-version.txt
           ls -l wasm-assets
           cat wasm-assets/wasm-version.txt
 
       - name: Upload the WASM assets as a run artifact
+        id: upload-artifact
         uses: actions/upload-artifact@v6
+        timeout-minutes: 5
         with:
           name: wasm-assets
           path: wasm-assets/
           if-no-files-found: error
           retention-days: 30
 
-      # The LAST step: `publish-wasm` goes by this output, so it is `true` only
-      # if every step above succeeded, including the load test and the upload.
-      - name: Record that the WASM was built
-        id: built
-        run: echo "built=true" >> "$GITHUB_OUTPUT"
+      # The LAST step, and it runs whatever happened above: this job's own
+      # verdict, which `publish-wasm` and the release body read instead of
+      # GitHub's `needs.build-wasm.result`. `built` is `true` only if the
+      # toolchain (installed now, or restored), the build, the load test and
+      # the upload of the assets all succeeded; `detail` says what each did.
+      - name: Record the verdict of this job
+        id: verdict
+        if: ${{ always() }}
+        env:
+          INSTALL: ${{ steps.install.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          LOADTEST: ${{ steps.loadtest.outcome }}
+          UPLOAD: ${{ steps.upload-artifact.outcome }}
+        run: |
+          set -eu
+          OK=false
+          if { [ "$INSTALL" = success ] || [ "$INSTALL" = skipped ]; } \
+             && [ "$BUILD" = success ] && [ "$LOADTEST" = success ] && [ "$UPLOAD" = success ]; then
+            OK=true
+          fi
+          echo "built=$OK" >> "$GITHUB_OUTPUT"
+          echo "detail=toolchain install: $INSTALL (skipped means restored from cache); build: $BUILD; load test: $LOADTEST; assets upload: $UPLOAD" >> "$GITHUB_OUTPUT"
 
   # =========================================================================
   # Collect, checksum, and (unless this is a dry run) tag and publish — to
@@ -875,10 +994,26 @@ jobs:
   # decision for the WASM to be non-fatal, and the separate SHA256SUMS-wasm,
   # were decided by Claude 2026-12-01, pending Meng's review.
   #
-  # What this job decides on is `needs.build-wasm.outputs.built`, which the
-  # last step of `build-wasm` sets, and NOT on `needs.build-wasm.result`: how a
-  # job with `continue-on-error` that fails is reported there is not something
-  # this file relies on.
+  # What this job decides on is `needs.build-wasm.outputs.built`, the verdict
+  # the last step of `build-wasm` writes, and NOT on `needs.build-wasm.result`:
+  # how a job with `continue-on-error` that fails is reported there is not
+  # something this file relies on, and the raw value is shown in the report
+  # only as extra detail, labelled as GitHub's own.
+  #
+  # Timeouts: each step that talks to the network has its own (see the note in
+  # `build-wasm` on why: the run conclusion after a JOB-level timeout is
+  # unmeasured), so a hang ends as a step failure and the `always()` steps at
+  # the end still run.
+  #
+  # The release body: the WASM section sits between `<!-- wasm-status -->` and
+  # `<!-- /wasm-status -->`. A re-run replaces what is between them, in place,
+  # and nothing else: text added by hand before or after survives. A body with
+  # only the first marker (written by an earlier version of this step, or
+  # damaged) has everything from it to the end replaced. If the section
+  # appears more than once, the first place keeps the new section and the
+  # others are removed, with markers and inside, and the step log says so.
+  # Lines are compared with a trailing CR removed, because a body saved from
+  # GitHub's web form has CRLF line ends.
   # =========================================================================
   publish-wasm:
     name: Attach the WASM
@@ -893,10 +1028,12 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ needs.resolve.outputs.tag }}
       BUILT: ${{ needs.build-wasm.outputs.built }}
+      BUILD_DETAIL: ${{ needs.build-wasm.outputs.detail }}
     steps:
       - name: Download the WASM assets
         if: env.BUILT == 'true'
         uses: actions/download-artifact@v8
+        timeout-minutes: 5
         with:
           name: wasm-assets
           path: wasm-assets
@@ -906,6 +1043,7 @@ jobs:
       - name: Checksum the WASM assets
         id: sums
         if: env.BUILT == 'true'
+        timeout-minutes: 2
         run: |
           set -euo pipefail
           cd wasm-assets
@@ -951,6 +1089,7 @@ jobs:
       - name: Upload the WASM assets to the release
         id: upload
         if: needs.resolve.outputs.publish == 'true' && env.BUILT == 'true'
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           gh release upload "$TAG" \
@@ -963,6 +1102,7 @@ jobs:
       - name: Check the release's WASM assets against SHA256SUMS-wasm
         id: verify
         if: needs.resolve.outputs.publish == 'true' && env.BUILT == 'true' && steps.upload.outcome == 'success'
+        timeout-minutes: 4
         run: |
           set -euo pipefail
           mkdir back
@@ -996,16 +1136,18 @@ jobs:
           fi
           echo "ok=$OK" >> "$GITHUB_OUTPUT"
           if [ "$OK" != true ]; then
-            echo "::warning title=WASM not attached::The WASM for ${TAG} was not built or not attached (built: ${BUILT:-false}, job result: ${BUILD_RESULT}, checksums: ${SUMS_OUTCOME}, upload: ${UPLOAD_OUTCOME}, check: ${VERIFY_OUTCOME}). The binaries are unaffected and this run stays green."
+            echo "::warning title=WASM not attached::The WASM for ${TAG} was not built or not attached. Build job: built=${BUILT:-false} (${BUILD_DETAIL:-the build job recorded nothing}); checksums: ${SUMS_OUTCOME}; upload: ${UPLOAD_OUTCOME}; check: ${VERIFY_OUTCOME}. The binaries are unaffected and this run stays green."
             {
               echo "### WASM: not attached (or not verified)"
               echo ""
               echo "| step | result |"
               echo "|------|--------|"
-              echo "| built | \`${BUILT:-false}\` (job result \`${BUILD_RESULT}\`) |"
+              echo "| build job | built \`${BUILT:-false}\`: ${BUILD_DETAIL:-the build job recorded nothing (it did not finish)} |"
               echo "| checksums | \`${SUMS_OUTCOME}\` |"
               echo "| upload | \`${UPLOAD_OUTCOME}\` |"
               echo "| check against SHA256SUMS-wasm | \`${VERIFY_OUTCOME}\` |"
+              echo ""
+              echo "The build job's result as GitHub reports it (with continue-on-error it may show \`success\` for a failed job; the verdict above is the one to read): \`${BUILD_RESULT}\`."
               echo ""
               echo "The binaries are unaffected, and this run is green on purpose: the WASM is an optional extra."
             } >> "$GITHUB_STEP_SUMMARY"
@@ -1013,8 +1155,11 @@ jobs:
 
       # Runs whatever happened above, so the release never promises a WASM it
       # does not have, and never stays silent about one it failed to build.
+      # `gh release view` and `gh release edit` are tried three times each.
       - name: Say in the release body what happened to the WASM
+        id: body
         if: ${{ always() && needs.resolve.outputs.publish == 'true' }}
+        timeout-minutes: 5
         env:
           OK: ${{ steps.outcome.outputs.ok }}
           BUILD_RESULT: ${{ needs.build-wasm.result }}
@@ -1025,14 +1170,26 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > body-now.md
-          # Everything from the marker to the end is this step's own text from an
-          # earlier attempt (a re-run after a failed WASM build); drop it, so the
-          # body never carries two verdicts. The marker is an HTML comment and
-          # does not show.
-          awk '$0 == "<!-- wasm-status -->" { exit } { print }' body-now.md > body.md
+
+          retry() {
+            local n=0
+            until "$@"; do
+              n=$((n + 1))
+              if [ "$n" -ge 3 ]; then echo "::error::failed 3 times: $*"; return 1; fi
+              echo "attempt $n of '$*' failed; trying again" >&2
+              sleep "${RETRY_SLEEP:-5}"
+            done
+          }
+          # `&&`, not two lines: `retry` runs this in an `until` condition, where
+          # `set -e` is off, so a failed `gh` on its own line would be followed by
+          # a `mv` of an empty file, and `retry` would call that a success.
+          fetch_body() {
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > body-now.tmp \
+              && mv body-now.tmp body-now.md
+          }
+
+          # The new section, between its two markers.
           {
-            echo ""
             echo "<!-- wasm-status -->"
             if [ "$OK" = true ]; then
               echo "### WASM"
@@ -1058,12 +1215,79 @@ jobs:
               echo ""
               echo "| step | result |"
               echo "|------|--------|"
-              echo "| built | \`${BUILT:-false}\` (job result \`${BUILD_RESULT}\`) |"
+              echo "| build job | built \`${BUILT:-false}\`: ${BUILD_DETAIL:-the build job recorded nothing (it did not finish)} |"
               echo "| checksums | \`${SUMS_OUTCOME}\` |"
               echo "| upload | \`${UPLOAD_OUTCOME}\` |"
               echo "| check against SHA256SUMS-wasm | \`${VERIFY_OUTCOME}\` |"
               echo ""
+              echo "The build job's result as GitHub reports it (with continue-on-error it may show \`success\` for a failed job; the verdict above is the one to read): \`${BUILD_RESULT}\`."
+              echo ""
               echo "Treat any \`jl4-core.*\` asset on this release as unverified unless \`SHA256SUMS-wasm\` lists it and the check above passed. Run: ${RUN_URL}"
             fi
-          } >> body.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file body.md
+            echo "<!-- /wasm-status -->"
+          } > section.md
+
+          # Put it in place of the old one (see the note above this job).
+          cat > merge.awk <<'AWK'
+          function bare(l) { sub(/\r$/, "", l); return l }
+          function addsection(   line) {
+            while ((getline line < SECTION) > 0) out[n++] = line
+            close(SECTION)
+          }
+          {
+            t = bare($0)
+            if (insec) { if (t == EM) insec = 0; next }
+            if (t == BM) { insec = 1; nsec++; if (!placed) { addsection(); placed = 1 }; next }
+            out[n++] = $0
+          }
+          END {
+            # `gh release view --jq .body` adds a newline of its own, so without
+            # this every run would add a blank line at the end of the body.
+            while (n > 0 && bare(out[n - 1]) == "") n--
+            if (!placed) {
+              if (n > 0) out[n++] = ""
+              addsection()
+            }
+            for (i = 0; i < n; i++) print out[i]
+            if (nsec > 1) print "found " nsec " WASM sections: kept the first place, removed the others" | "cat 1>&2"
+            if (insec) print "the last WASM section had no end marker: replaced it to the end of the body" | "cat 1>&2"
+            if (nsec == 0) print "no WASM section yet: added one at the end" | "cat 1>&2"
+          }
+          AWK
+
+          retry fetch_body
+          # A release body is never empty (`publish` writes one). If this one is,
+          # something is wrong with what was read, and editing it would replace
+          # the whole body with the WASM section alone.
+          if ! grep -q '[^[:space:]]' body-now.md; then
+            echo "::error::The release body of $TAG came back empty; not editing it."
+            exit 1
+          fi
+          awk -v BM="<!-- wasm-status -->" -v EM="<!-- /wasm-status -->" -v SECTION=section.md -f merge.awk body-now.md > body.md
+          if ! grep -q '[^[:space:]]' body.md || ! grep -q '^<!-- wasm-status -->' body.md; then
+            echo "::error::The merged release body is empty or has no WASM section; not editing the release."
+            exit 1
+          fi
+          retry gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file body.md
+
+      # Only when the body could not be updated, whether or not the WASM is
+      # attached: without it, a green run and an attached WASM that the body
+      # never mentions would leave no sign of either.
+      - name: Warn that the release body could not be updated
+        if: ${{ always() && steps.body.outcome == 'failure' }}
+        env:
+          OK: ${{ steps.outcome.outputs.ok }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$OK" = true ]; then
+            STATE="The four WASM assets are attached and checked against SHA256SUMS-wasm, but the body does not say so."
+          else
+            STATE="The WASM is not attached or not verified (see this job's summary), and the body does not say so."
+          fi
+          echo "::warning title=Release body not updated::The body of release ${TAG} could not be updated after 3 attempts. ${STATE} Run: ${RUN_URL}"
+          {
+            echo ""
+            echo "### Release body not updated"
+            echo ""
+            echo "${STATE} The body of \`${TAG}\` could not be updated after 3 attempts."
+          } >> "$GITHUB_STEP_SUMMARY"
