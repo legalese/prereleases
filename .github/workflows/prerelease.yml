@@ -18,6 +18,11 @@
 # Run-workflow button works — the thing that forced `gh workflow run --ref
 # unstable` gymnastics when the file lived on l4-ide's non-default branch.
 #
+# The release also carries the L4 core compiled to WebAssembly (jl4-core.wasm,
+# jl4-core.mjs, wasm-version.txt), built from the same pinned commit by the
+# `build-wasm` job. It is attached by `publish-wasm` AFTER `publish` has
+# released the binaries, so a failure of the WASM cannot hold them back.
+#
 # Adapted 2026-08-10 from l4-ide's .github/workflows/unstable-prerelease.yml
 # (branch unstable), whose foot-of-file notes record the measured history of
 # every step below: three runs (31011661044 dry, 31015006781 real,
@@ -72,6 +77,9 @@ env:
   # ancestor workflow's runs (l4-ide builds locally with 9.10.3; CI pins
   # 9.10.2 — see l4-ide's pr-checks.yml and main-tag.yml, which use the same).
   GHC_VERSION: "9.10.2"
+  # The GHC WASM toolchain flavour, as l4-ide's main-tag.yml and pr-checks.yml
+  # pin it (GHC_WASM_VERSION there). Used only by `build-wasm`.
+  GHC_WASM_VERSION: "9.10"
 
 jobs:
   # =========================================================================
@@ -444,6 +452,196 @@ jobs:
           retention-days: 30
 
   # =========================================================================
+  # Build jl4-core as WebAssembly, at the SAME commit as the binaries.
+  #
+  # This job runs beside `build`, needs only `resolve`, and is NOT among the
+  # `needs` of `publish`: a slow or failed WASM build can neither delay nor
+  # block the l4 and jl4-lsp release. `publish-wasm`, further down, attaches
+  # the result to the release afterwards, or says in the release body that
+  # there is none.
+  #
+  # The recipe is the `build-wasm` job of l4-ide's main-tag.yml, with the load
+  # test of the `wasm-build` job of its pr-checks.yml, and the same cache keys.
+  # Caches are repo-scoped, so none of l4-ide's is readable here: the first run
+  # of this job on the shelf builds the toolchain and every dependency from
+  # nothing.
+  # =========================================================================
+  build-wasm:
+    name: Build WASM
+    needs: resolve
+    runs-on: ubuntu-latest
+    # The run, and with it the `unstable-prerelease` concurrency group, stays
+    # open until this job ends, so a hung build would hold up the next
+    # prerelease. A cold run (no toolchain cache, no dependency cache) is the
+    # long case; this leaves it room and not six hours.
+    timeout-minutes: 90
+    steps:
+      # The SHA the `resolve` job pinned, never the branch name, for the same
+      # reason as in `build`: the WASM must be a build of the program whose
+      # archives it sits beside.
+      - uses: actions/checkout@v5
+        with:
+          repository: legalese/l4-ide
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: true
+
+      - name: Confirm the checkout is the resolved commit
+        env:
+          WANT: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          GOT="$(git rev-parse HEAD)"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::Checked out $GOT but the resolve job pinned $WANT."
+            exit 1
+          fi
+          echo "Building $GOT"
+
+      - name: Install system dependencies
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update && break
+            echo "Retry $i: apt-get update failed, waiting 10s..."
+            sleep 10
+          done
+          sudo apt-get install -y curl xz-utils binaryen
+
+      - name: Cache GHC WASM toolchain
+        id: cache-ghc-wasm
+        uses: actions/cache@v5
+        with:
+          path: ~/.ghc-wasm
+          key: ghc-wasm-${{ env.GHC_WASM_VERSION }}-${{ runner.os }}
+
+      - name: Install GHC WASM toolchain
+        if: steps.cache-ghc-wasm.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/raw/master/bootstrap.sh | FLAVOUR=${{ env.GHC_WASM_VERSION }} bash
+
+      - name: Verify GHC WASM installation
+        run: |
+          source ~/.ghc-wasm/env
+          wasm32-wasi-ghc --version
+          wasm32-wasi-cabal --version
+
+      - name: Cache WASM dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.ghc-wasm/.cabal/store
+            dist-newstyle
+          key: wasm-deps-${{ env.GHC_WASM_VERSION }}-${{ hashFiles('cabal-wasm.project', 'jl4-core/jl4-core.cabal', 'jl4-wasm/jl4-wasm.cabal') }}
+          restore-keys: |
+            wasm-deps-${{ env.GHC_WASM_VERSION }}-
+
+      - name: Build WASM binary
+        run: |
+          source ~/.ghc-wasm/env
+          wasm32-wasi-cabal update
+          wasm32-wasi-cabal build jl4-wasm --project-file=cabal-wasm.project
+
+      # `dist-newstyle` comes back from the cache of an EARLIER build, and a
+      # build of another package version leaves its own directory in it, so
+      # `find dist-newstyle -name jl4-wasm.wasm`, which the two l4-ide
+      # workflows use, can return the stale one. Cabal's plan for THIS build
+      # names the directory of the executable it just built; read it from
+      # there, so a stale sibling is never looked at.
+      - name: Find the WASM binary
+        id: locate
+        run: |
+          set -eu
+          DIST="$(jq -r '."install-plan"[] | select(."pkg-name" == "jl4-wasm" and ."component-name" == "exe:jl4-wasm") | ."dist-dir"' dist-newstyle/cache/plan.json)"
+          if [ "$(printf '%s\n' "$DIST" | grep -c .)" -ne 1 ]; then
+            echo "::error::dist-newstyle/cache/plan.json names no single dist-dir for exe:jl4-wasm; got:"
+            printf '%s\n' "$DIST"
+            exit 1
+          fi
+          WASM="$DIST/build/jl4-wasm/jl4-wasm.wasm"
+          if [ ! -f "$WASM" ]; then
+            echo "::error::The build left no $WASM"
+            exit 1
+          fi
+          echo "path=$WASM" >> "$GITHUB_OUTPUT"
+          echo "Found WASM at: $WASM"
+
+      - name: Generate JS FFI glue code
+        env:
+          WASM_PATH: ${{ steps.locate.outputs.path }}
+        run: |
+          source ~/.ghc-wasm/env
+          $(wasm32-wasi-ghc --print-libdir)/post-link.mjs -i "$WASM_PATH" -o dist-newstyle/jl4-wasm.mjs
+
+      - name: Optimize WASM binary
+        env:
+          WASM_PATH: ${{ steps.locate.outputs.path }}
+        run: |
+          wasm-opt -Oz "$WASM_PATH" -o "$WASM_PATH.opt"
+          mv "$WASM_PATH.opt" "$WASM_PATH"
+          ls -lh "$WASM_PATH"
+
+      # The load test of l4-ide's pr-checks.yml (`wasm-build`), with the path
+      # passed in the environment instead of spliced into the script text. It
+      # runs on a dry run as well: that is the point of a rehearsal.
+      - name: Test WASM binary loads
+        env:
+          WASM_PATH: ${{ steps.locate.outputs.path }}
+        run: |
+          source ~/.ghc-wasm/env
+          ~/.ghc-wasm/nodejs/bin/node - <<'JS'
+          const fs = require('fs');
+
+          async function test() {
+            console.log('Loading WASM module...');
+            const wasmBuffer = fs.readFileSync(process.env.WASM_PATH);
+            const module = await WebAssembly.compile(wasmBuffer);
+
+            console.log('Module compiled successfully');
+            console.log('Exports:', WebAssembly.Module.exports(module).map(e => e.name).slice(0, 10), '...');
+
+            // Check for our expected exports
+            const exports = WebAssembly.Module.exports(module).map(e => e.name);
+            const required = ['l4_check', 'l4_hover', 'l4_completions', 'l4_semantic_tokens', 'l4_eval'];
+            const missing = required.filter(r => !exports.includes(r));
+
+            if (missing.length > 0) {
+              console.error('Missing exports:', missing);
+              process.exit(1);
+            }
+
+            console.log('All required exports present!');
+          }
+
+          test().catch(e => { console.error(e); process.exit(1); });
+          JS
+
+      # The three files main-tag.yml's release carries, under the same names.
+      # `wasm-version.txt` is `<YYYYMMDD>-<first 8 of the commit>`, the format
+      # of main-tag.yml's, with the day taken from the `resolve` job so it is
+      # the day in the tag.
+      - name: Stage the WASM assets
+        env:
+          WASM_PATH: ${{ steps.locate.outputs.path }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          BUILT_AT: ${{ needs.resolve.outputs.built_at }}
+        run: |
+          set -eu
+          mkdir -p wasm-assets
+          cp "$WASM_PATH" wasm-assets/jl4-core.wasm
+          cp dist-newstyle/jl4-wasm.mjs wasm-assets/jl4-core.mjs
+          DAY="${BUILT_AT%% *}"
+          echo "${DAY//-/}-${SHA:0:8}" > wasm-assets/wasm-version.txt
+          ls -l wasm-assets
+          cat wasm-assets/wasm-version.txt
+
+      - name: Upload the WASM assets as a run artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: wasm-assets
+          path: wasm-assets/
+          if-no-files-found: error
+          retention-days: 30
+
+  # =========================================================================
   # Collect, checksum, and (unless this is a dry run) tag and publish — to
   # THIS repo.
   #
@@ -636,3 +834,184 @@ jobs:
           make_latest: "false"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # =========================================================================
+  # Attach the WASM to the release, AFTER the binaries are out.
+  #
+  # `publish` has already finished by the time this job starts, so nothing here
+  # can delay or undo it. Whatever happens to the WASM, this job ends by
+  # saying so in the release body: either what was attached, or that nothing
+  # was and why.
+  #
+  # `always()`: without it a failed `build-wasm` would skip this job, and the
+  # release would say nothing. The `publish.result == 'success'` test keeps it
+  # from running when there is no release to attach to. On a dry run the job
+  # checksums the assets and prints what it would do, and touches no release.
+  #
+  # The one existing asset this job touches is SHA256SUMS, and it only ADDS
+  # lines: the archive lines stay first, byte for byte, which the step checks
+  # before and after. The lines are appended because a checksum file written
+  # before the WASM exists cannot list it, and `publish` is not allowed to wait
+  # for the WASM. Between the delete and the re-upload that `--clobber` does,
+  # SHA256SUMS is missing from the release for about a second.
+  # =========================================================================
+  publish-wasm:
+    name: Attach the WASM
+    needs: [resolve, publish, build-wasm]
+    if: ${{ always() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # upload assets to, and edit the body of, THIS repo's release; no other job but `publish` has this
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - name: Download the WASM assets
+        if: needs.build-wasm.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-assets
+          path: wasm-assets
+
+      - name: Checksum the WASM assets
+        id: sums
+        if: needs.build-wasm.result == 'success'
+        run: |
+          set -euo pipefail
+          cd wasm-assets
+          for F in jl4-core.wasm jl4-core.mjs wasm-version.txt; do
+            [ -s "$F" ] || { echo "::error::$F is missing or empty"; exit 1; }
+          done
+          # Bare filenames, the form `publish` writes, so `sha256sum -c` works
+          # from the directory the assets were downloaded into.
+          sha256sum jl4-core.wasm jl4-core.mjs wasm-version.txt > ../wasm.sums
+          sha256sum -c ../wasm.sums
+          {
+            echo "### WASM assets"
+            echo ""
+            echo "| file | bytes |"
+            echo "|------|-------|"
+            for F in jl4-core.wasm jl4-core.mjs wasm-version.txt; do
+              echo "| \`$F\` | $(wc -c < "$F" | tr -d ' ') |"
+            done
+            echo ""
+            echo '```'
+            cat ../wasm.sums
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry run — stopping before the release
+        if: needs.resolve.outputs.publish != 'true'
+        env:
+          BUILD_RESULT: ${{ needs.build-wasm.result }}
+        run: |
+          if [ "$BUILD_RESULT" = success ]; then
+            echo "::notice::DRY RUN. Built, load-tested and checksummed the WASM for ${TAG} but changed no release."
+            {
+              echo ""
+              echo "> **Dry run.** Nothing was attached to a release. The assets are attached to this run as the \`wasm-assets\` artifact."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::DRY RUN. The WASM build for ${TAG} ended '${BUILD_RESULT}', so there is nothing to checksum. No release was changed."
+            {
+              echo ""
+              echo "> **Dry run.** The WASM build ended \`${BUILD_RESULT}\`. Nothing was attached to a release."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # `--clobber` on the three WASM files only, so that "Re-run failed jobs"
+      # can repair a release whose first attempt got as far as uploading them:
+      # the re-run's own build is what the checksum step then lists. It never
+      # touches an archive. This job needs the repository's "Immutable
+      # releases" setting to stay OFF (it was off on 2026-12-01, as was the
+      # `immutable` flag of the three newest releases): with it on, GitHub
+      # refuses to add an asset to a published release, and this step fails,
+      # loudly.
+      - name: Upload the WASM assets to the release
+        id: upload
+        if: needs.resolve.outputs.publish == 'true' && needs.build-wasm.result == 'success'
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            wasm-assets/jl4-core.wasm wasm-assets/jl4-core.mjs wasm-assets/wasm-version.txt \
+            --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Add the WASM lines to SHA256SUMS
+        id: release-sums
+        if: needs.resolve.outputs.publish == 'true' && needs.build-wasm.result == 'success' && steps.upload.outcome == 'success'
+        run: |
+          set -euo pipefail
+          mkdir old new back
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir old
+
+          # Only touch a file this step understands: the three archive lines
+          # `publish` wrote first, then either nothing or the WASM lines of an
+          # earlier attempt of this job (a re-run), which are replaced. Anything
+          # else is a file this step has not seen, and it stops.
+          head -n 3 old/SHA256SUMS > old/archives
+          tail -n +4 old/SHA256SUMS > old/rest
+          if [ "$(wc -l < old/archives | tr -d ' ')" -ne 3 ] || grep -q -v -E '^[0-9a-f]{64} [ *]l4-.*\.tar\.gz$' old/archives \
+             || grep -q -v -E '^[0-9a-f]{64} [ *](jl4-core\.wasm|jl4-core\.mjs|wasm-version\.txt)$' old/rest; then
+            echo "::error::SHA256SUMS on $TAG is not three archive lines (and perhaps WASM lines) as this step expects:"
+            cat old/SHA256SUMS
+            exit 1
+          fi
+
+          cat old/archives wasm.sums > new/SHA256SUMS
+          cmp old/archives <(head -n 3 new/SHA256SUMS)
+          (cd wasm-assets && sha256sum -c <(tail -n 3 ../new/SHA256SUMS))
+
+          gh release upload "$TAG" new/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+
+          # Read it back from the release: what is there is what was meant.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir back
+          cmp back/SHA256SUMS new/SHA256SUMS
+          cat back/SHA256SUMS
+
+      # Runs whatever happened above, so the release never promises a WASM it
+      # does not have, and never stays silent about one it failed to build.
+      - name: Say in the release body what happened to the WASM
+        if: ${{ always() && needs.resolve.outputs.publish == 'true' }}
+        env:
+          BUILD_RESULT: ${{ needs.build-wasm.result }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          SUMS_OUTCOME: ${{ steps.release-sums.outcome }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > body-now.md
+          # Everything from the marker to the end is this step's own text from an
+          # earlier attempt (a re-run after a failed WASM build); drop it, so the
+          # body never carries two verdicts. The marker is an HTML comment and
+          # does not show.
+          awk '$0 == "<!-- wasm-status -->" { exit } { print }' body-now.md > body.md
+          {
+            echo ""
+            echo "<!-- wasm-status -->"
+            if [ "$BUILD_RESULT" = success ] && [ "$UPLOAD_OUTCOME" = success ] && [ "$SUMS_OUTCOME" = success ]; then
+              echo "### WASM"
+              echo ""
+              echo "\`jl4-core.wasm\` and \`jl4-core.mjs\` are the L4 core compiled to WebAssembly (GHC WASM ${GHC_WASM_VERSION},"
+              echo "optimised with \`wasm-opt -Oz\`, checked to load and to export \`l4_check\`, \`l4_hover\`, \`l4_completions\`,"
+              echo "\`l4_semantic_tokens\` and \`l4_eval\`),"
+              echo "built from the same commit as the archives above, \`${SHA}\`."
+              echo "\`wasm-version.txt\` holds \`<YYYYMMDD>-<first 8 of the commit>\`. Their SHA-256 lines are in \`SHA256SUMS\`."
+              echo "They were attached after the archives were published."
+            else
+              echo "### WASM: not attached (or not verified)"
+              echo ""
+              echo "The WASM for this release was not built, or not attached, or not checksummed."
+              echo "The archives above are unaffected."
+              echo ""
+              echo "| step | result |"
+              echo "|------|--------|"
+              echo "| build | \`${BUILD_RESULT}\` |"
+              echo "| upload | \`${UPLOAD_OUTCOME}\` |"
+              echo "| checksums | \`${SUMS_OUTCOME}\` |"
+              echo ""
+              echo "Treat any \`jl4-core.*\` asset on this release as unverified unless \`SHA256SUMS\` lists it. Run: ${RUN_URL}"
+            fi
+          } >> body.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file body.md

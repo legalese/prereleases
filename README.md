@@ -28,13 +28,46 @@ extracts to a directory of its own name holding `l4`, `jl4-lsp`, a
 `libraries/` copy of the L4 standard library, and `BUILD-INFO.txt`. The
 release body carries copy-paste download instructions.
 
+### The WebAssembly build
+
+Each release also carries the L4 core compiled to WebAssembly, built from the
+same `l4-ide` commit as the archives: `jl4-core.wasm`, `jl4-core.mjs` (its
+JavaScript glue) and `wasm-version.txt` (`<YYYYMMDD>-<first 8 of the commit>`),
+under the names `l4-ide`'s `main-tag.yml` gives them on its releases. Their
+SHA-256 lines are appended to `SHA256SUMS`, after the three archive lines.
+
+They arrive **after** the archives: the workflow publishes the binaries first
+and attaches the WebAssembly when its own job finishes, so a failed or slow
+WebAssembly build never holds the binaries back. A release page opened in
+that window has the archives and no `jl4-core.*` yet. If the build or the
+attach fails, the release body says so under "WASM: not attached", with the
+result of each step and a link to the run; treat any `jl4-core.*` asset on
+such a release as unverified unless `SHA256SUMS` lists it. "Re-run failed
+jobs" on that run repairs the release: the WASM section replaces the failure
+note and the WASM lines in `SHA256SUMS` are replaced, never doubled. Releases
+cut before the WebAssembly build was added carry no `jl4-core.*` at all.
+
+Two things follow from attaching afterwards. `SHA256SUMS` is edited once after
+publication (three lines appended, the archive lines unchanged), and the run
+stays open, and so holds the `unstable-prerelease` concurrency group, until the
+WebAssembly job ends (its limit is 90 minutes). The run also turns red when the
+WebAssembly fails, although the binaries are out.
+
 ## Cutting a build
 
 `.github/workflows/prerelease.yml`, dispatched by hand (Actions → Run
 workflow, or `gh workflow run prerelease.yml --repo legalese/prereleases`).
 `dry_run` defaults to **true** — a full rehearsal that builds, smoke-tests
-and checksums everything but creates no tag and no release. Uncheck it to
-publish. Publishing is an outward-facing act; a human decides when.
+and checksums everything, WebAssembly included (its load test too), but
+creates no tag and no release. Uncheck it to publish. Publishing is an
+outward-facing act; a human decides when.
+
+The WebAssembly job keeps its toolchain and dependencies in this repo's Actions
+cache, which no other repo's cache can fill. The first run after the cache is
+empty (or after seven days without a run, when GitHub evicts it) installs the
+toolchain and builds every dependency from nothing, and takes much longer than
+the archives do. With warm caches, `l4-ide`'s own CI runs the same steps in 4 to
+7 minutes.
 
 ## Using a shelf build in VS Code's L4 extension
 
